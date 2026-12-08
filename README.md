@@ -2,7 +2,7 @@
 
 **Tárgy:** Linux Programozás (VIAUJV57) - házi feladat
 **Hallgató:** Fogti István HN4DTH - egyéni munka
-**Demóvideó:** _link_
+**Demóvideó:** DEMO_lbrproxy.mp4
 
 ## Összefoglaló
 
