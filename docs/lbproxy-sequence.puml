@@ -1,0 +1,134 @@
+@startuml lbproxy-sequence
+' Sequence diagram of lbproxy.c: startup, the accept loop, one connection
+' handled by a forked child, child reaping and orderly shutdown.
+' Render: plantuml -tsvg lbproxy-sequence.puml
+
+title lbproxy – startup, one client connection, shutdown
+
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 320
+skinparam sequenceGroupBodyBackgroundColor transparent
+skinparam noteBackgroundColor #FFFDE7
+
+actor "Operator" as OP
+actor "Client" as CL
+box "lbproxy" #F4F6F8
+  participant "Parent\nmain() / accept loop" as P
+  participant "Child\nhandle_client()" as C
+  database "Shared memory\nmmap + sem_t lock" as SHM
+end box
+participant "Log\nlog_fd (file or stderr)" as LOG
+participant "Backend\nip:port (1..8)" as B
+
+== Startup: main() ==
+
+OP -> P : lbproxy [-f | -d] [-c <config>] <port> <ip:port> ...
+activate P
+P -> P : parse_args(): getopt, add_backend() per address,\nread_config() if -c is given
+note right of P : bad argument or config line → exit(1)
+P -> LOG : open(log_file, O_WRONLY | O_CREAT | O_APPEND)\n(still root; log_fd stays stderr if log_file is unset)
+P -> SHM : mmap(MAP_SHARED | MAP_ANONYMOUS)\nsem_init(&lock, pshared = 1, value = 1)
+P -> P : socket(), SO_REUSEADDR,\nbind(INADDR_ANY:port), listen(128)
+P -> P : drop_privileges(): getpwnam, getgrnam,\ninitgroups, setgid, setuid, then check setuid(0) fails
+opt -d (daemon mode)
+  P -> P : daemonize(): fork, setsid, umask(0), chdir("/"),\nfds 0–2 → /dev/null
+  P --> OP : original process exits(0), the daemon child carries on as Parent
+end
+P -> P : sigaction: SIGTERM, SIGINT → on_stop_signal (no SA_RESTART)\nSIGPIPE → SIG_IGN, SIGCHLD → on_child_signal (SA_RESTART)
+note right of P : any startup failure → exit(2)
+
+== Accept loop (while !stop_requested) ==
+
+CL -> P : TCP connect
+P -> P : client_fd = accept(), inet_ntop(client IP)
+alt active_children >= max_conn
+  P -> CL : 503 Service Unavailable (send with MSG_DONTWAIT)
+  P -> LOG : action=conn_limit
+  P -> P : recv(MSG_DONTWAIT) to discard the request, close(client_fd)
+else rate_limit_ok() fails (more than rate_n connections from this IP in rate_t s)
+  P -> CL : 429 Too Many Requests + Retry-After (MSG_DONTWAIT)
+  P -> LOG : action=rate_limit
+  P -> P : recv(MSG_DONTWAIT) to discard the request, close(client_fd)
+else accepted
+  P -> P : sigprocmask(SIG_BLOCK, SIGCHLD)
+  create C
+  P -> C : fork()
+  P -> P : active_children++, sigprocmask(SIG_UNBLOCK, SIGCHLD),\nclose(client_fd)
+  note right of P : the parent goes straight back to accept();\nit never blocks on client traffic
+end
+
+== Child process, concurrent with the accept loop: handle_client() ==
+
+activate C
+C -> C : SIGTERM, SIGINT → SIG_DFL, close(listening socket)
+loop until the empty line (CRLF CRLF) ending the header arrives
+  CL -> C : request header bytes (poll + read)
+end
+note right of C
+  Every rejection below goes through child_error(code, action):
+  write_log(action) → send_error(code) → shutdown(SHUT_WR)
+  → read and drop input for at most 2 s → exit(0)
+end note
+
+alt header reaches 8192 bytes
+  C -> CL : 431 Request Header Fields Too Large (action=bad_request)
+else header_timeout passes since accept
+  C -> CL : 408 Request Timeout (action=bad_request)
+else client closes before the header ends
+  C -> LOG : action=bad_request (no response sent)
+else NUL byte in header, request line not 3 fields,\ntarget not "/...", version not HTTP/1.0 or 1.1, %00 in target
+  C -> CL : 400 Bad Request (action=bad_request)
+else method is not GET, HEAD or POST
+  C -> CL : 405 Method Not Allowed + Allow (action=method_denied)
+else URL-decoded target contains "../" (WAF)
+  C -> CL : 403 Forbidden (action=waf_block)
+else valid request
+  loop connect_backend(): at most backend_count attempts
+    C -> SHM : sem_wait; take the next backend i with down_until[i] <= now\n(round robin from next_backend), advance next_backend; sem_post
+    C -> B : connect_with_timeout(): non-blocking connect, poll(POLLOUT) up to 2 s
+    opt connect failed or timed out
+      C -> SHM : sem_wait; down_until[i] = now + backend_down_sec; sem_post
+    end
+  end
+  alt no backend could be reached
+    C -> CL : 503 Service Unavailable (action=no_backend)
+  else connected to backend i
+    C -> LOG : action=pass backend=<ip:port>
+    C -> B : one write_all(): "<METHOD> <target> HTTP/1.0" CRLF\n+ "X-Forwarded-For: <client IP>" CRLF\n+ rest of the header and any body bytes already read
+    loop forward(): while poll(client, backend, idle_timeout) > 0
+      opt backend readable
+        B -> C : response bytes
+        C -> CL : write_all()
+        note right of C : backend closed (read <= 0) or write error → stop
+      end
+      opt client readable
+        alt data
+          CL -> C : request body bytes
+          C -> B : write_all()
+        else EOF
+          C -> B : shutdown(SHUT_WR), keep reading the response
+        end
+      end
+    end
+    note right of C : forward() also stops after idle_timeout s with no traffic
+  end
+end
+C -> C : exit(0), which closes the client and backend sockets
+C -->> P : SIGCHLD
+deactivate C
+destroy C
+P -> P : on_child_signal(): waitpid(-1, WNOHANG) in a loop,\nactive_children-- per reaped child
+
+== Orderly shutdown ==
+
+OP -> P : SIGTERM or SIGINT
+P -> P : on_stop_signal(): stop_requested = 1,\nblocked accept() returns EINTR
+P -> P : leave the loop, close(listening socket), return 0
+note right of P
+  Children already running finish their connection
+  (at most idle_timeout more). Ctrl-C in the foreground
+  goes to the whole process group and stops them too.
+end note
+deactivate P
+
+@enduml

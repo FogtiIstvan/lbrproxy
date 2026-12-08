@@ -1,0 +1,38 @@
+[
+  {
+    "message": "hello",
+    "backend": "backend2",
+    "client": "127.0.0.1",
+    "time": "2026-12-08T08:54:02+00:00"
+  },
+  {
+    "message": "hello",
+    "backend": "backend1",
+    "client": "127.0.0.1",
+    "time": "2026-12-08T08:54:07+00:00"
+  },
+  {
+    "message": "hello",
+    "backend": "backend2",
+    "client": "127.0.0.1",
+    "time": "2026-12-08T08:54:09+00:00"
+  },
+  {
+    "message": "hello",
+    "backend": "backend1",
+    "client": "127.0.0.1",
+    "time": "2026-12-08T08:54:10+00:00"
+  },
+  {
+    "message": "hello",
+    "backend": "backend2",
+    "client": "127.0.0.1",
+    "time": "2026-12-08T08:54:21+00:00"
+  },
+  {
+    "message": "hello",
+    "backend": "backend1",
+    "client": "127.0.0.1",
+    "time": "2026-12-08T08:54:23+00:00"
+  }
+]
